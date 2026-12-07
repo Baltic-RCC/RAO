@@ -1,7 +1,7 @@
 # Base image with third-party dependencies, shared by all RAO services.
 # Digest-pinned for reproducible builds; Dependabot (docker ecosystem) proposes digest updates.
 # Platform has to be defined if using with ARM64 architecture: FROM --platform=linux/amd64 ...
-FROM python:3.11-slim@sha256:61e01f72680f86a5279ad510818ab7b2ee9f049822589d4e34e33e044360356c AS rao-base
+FROM python:3.15-slim@sha256:08a4c22c92b79ec821a7ad49768480039ee5b7accac3955228e75366e30abc8e AS rao-base
 
 # Set non root user
 ARG GID=1000
