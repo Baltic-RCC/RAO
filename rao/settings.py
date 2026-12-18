@@ -34,6 +34,8 @@ class RaoHandlerSettings(AppSettings):
     # get the 'topologyWeakSubstation' activation cost
     crac_weak_substation_check: bool = True
     crac_weak_substation_min_kv: float = 330.0
+    # remedial actions, scoped to the violation countries (TSO). 'unlimited' has all of them and the boundary line
+    rao_stages: list[Literal["topology", "countertrade", "redispatch", "unlimited"]] = ["topology", "countertrade", "redispatch", "unlimited"]
     # Optimizer
     # RAO objective function (rao.parameters.profiles.OBJECTIVE_OVERRIDES), only MIN_COST uses the remedial action costs
     rao_objective: Literal["MIN_COST", "MAX_MIN_MARGIN"] = "MIN_COST"

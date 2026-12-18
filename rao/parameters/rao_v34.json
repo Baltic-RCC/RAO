@@ -29,8 +29,7 @@
         "injection-ra-sensitivity-threshold" : 1e-6,
         "linear-optimization-solver" : {
           "solver" : "CBC",
-          "relative-mip-gap" : 0.001,
-          "solver-specific-parameters" : "THREADS 10 MAXTIME 3000"
+          "relative-mip-gap" : 0.001
         }
       },
       "topological-actions-optimization" : {

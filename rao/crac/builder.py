@@ -8,8 +8,14 @@ import json
 from common.decorators import performance_counter
 from rao.crac.bay_switches import BaySwitches
 from rao.crac.context import CracWorkaroundContext
-from rao.crac.costly_ra.boundary_injection_lookup import find_boundary_lines
-from rao.crac.costs import CostConfig, OPPOSITE_DIRECTION_SUFFIX, injection_range_action_types, network_action_types
+from rao.crac.costly_ra.countertrade import (build_countertrade_actions, element_countries, neighbour_countries,
+                                             network_generators, scope_countries)
+from rao.crac.costly_ra.redispatch import build_injection_range_actions
+from rao.crac.costly_ra.sources import NcRemedialActionRowSource
+from rao.crac.costly_ra.boundary_injection_lookup import (COUNTRIES_TO_COUNTERTRADE, find_boundary_generators,
+                                                          find_boundary_lines)
+from rao.crac.costs import (CostConfig, OPPOSITE_DIRECTION_SUFFIX, boundary_line_actions, injection_range_action_types,
+                            network_action_types)
 from rao.crac.substation_security import SubstationLines, weak_substation_actions
 
 
@@ -34,13 +40,16 @@ class CracBuilder:
         self._crac = None
         self.workaround = workaround or CracWorkaroundContext()
         self.costs = costs
-        # pypowsybl network the RAO runs on: boundary lines and weakly connected substations (costs) and open bay
-        # switches are read from it
+        # pypowsybl network the RAO runs on: countertrade keys follow its target_p, boundary lines and weakly
+        # connected substations (costs), open bay switches and the equipment status are read from it
         self.iidm_network = iidm_network
         # Lines counted from this voltage for weakly connected substations, None disables the check
         self.weak_substation_min_kv = weak_substation_min_kv
         self._substation_lines = None
         self._bay_switches = None
+        self._in_service = None
+        # Ids of both actions of the 'upAndDown' topology action pairs (reserve actions)
+        self._up_and_down_ids = set()
 
         # BaseVoltage nominal voltages live in the EQ boundary file, capture them before it is excluded
         self.base_voltages = {}
@@ -1044,12 +1053,14 @@ class CracBuilder:
         """
         TopologyAction type grid alteration can only have property range with direction "none" or "upAndDown"
         "none" - sets value only what defined under normalValue
-        "upAndDown" - allows RAO to connect or disconnect equipment not depending on what in normalValue or what
-        actual status of equipment in current case
+        "upAndDown" - allows RAO to connect or disconnect equipment not depending on what in normalValue, the action
+        not changing the current status of the equipment is removed by remove_ineffective_up_and_down_actions()
         """
 
         def _get_opposite_terminal_connection_value(value: str):
             return "open" if value == "close" else "close"
+
+        self._up_and_down_ids = set()
 
         # Grid state alteration remedial actions
         grid_state_alteration = self.data.key_tableview("GridStateAlteration.GridStateAlterationRemedialAction",
@@ -1150,6 +1161,97 @@ class CracBuilder:
                 }
                 opposite_network_action = network_action.model_copy(update=_updates)
                 self._crac.networkActions.append(opposite_network_action)
+                self._up_and_down_ids.update({network_action.id, opposite_network_action.id})
+
+    def _violation_operator(self, violated_element_ids: list[str]) -> str | None:
+        """
+        TSO (CNEC operator) of the violated elements, taken from the CNECs already built.
+        SAR ACDCTerminal ids are resolved to their equipment when they are Terminals; 3W legs
+        ('-LegN') match their base transformer. Ids are ordered by loading, the first one wins.
+        """
+        operators = {}
+        for cnec in self._crac.flowCnecs:
+            operators.setdefault(re.sub(r"-Leg\d+$", "", str(cnec.networkElementId)).lstrip("_"), cnec.operator)
+
+        found = []
+        for element_id in violated_element_ids:
+            element_id = str(element_id).lstrip("_")
+            equipment = str(self._resolve_terminal_equipment(element_id) or element_id).lstrip("_")
+            if operator := operators.get(equipment):
+                found.append(operator)
+        if len(set(found)) > 1:
+            logger.warning(f"Violations in several TSOs {sorted(set(found))}, redispatch scoped to the most loaded: {found[0]}")
+        return found[0] if found else None
+
+    def process_redispatch_actions(self, instant: str = "curative", violated_element_ids: list[str] | None = None):
+        """
+        Redispatching RotatingMachineAction remedial actions -> one InjectionRangeAction per unit.
+
+        Retrieved from the same remedial action data (NC RemedialAction profile) as the topology
+        actions. Pmin/Pmax come from the StaticPropertyRange normalValue of the DOWN/UP alterations
+        and availability from normalAvailable/normalEnabled; the network model is not used.
+        Costs are assigned afterwards for all remedial actions by apply_costs().
+        With violated_element_ids, only the redispatch actions of the TSO that has the violation
+        are kept (see _violation_operator); without a TSO match no redispatch action is added.
+        See rao.crac.costly_ra.redispatch for the mapping rules.
+        """
+        rows = NcRemedialActionRowSource(self.data).read()
+        if violated_element_ids is not None:
+            operator = self._violation_operator(violated_element_ids)
+            if operator is None:
+                logger.warning(f"No CNEC operator found for violated elements {list(violated_element_ids)}, "
+                               f"no redispatch actions added")
+                rows = []
+            else:
+                rows = [row for row in rows if row.party == operator]
+                logger.info(f"Redispatch scoped to violation TSO {operator}: {len(rows)} remedial action rows")
+        result = build_injection_range_actions(rows, instant=instant)
+        logger.debug(f"Redispatch remedial actions:\n{result.summary()}")
+        if result.actions:
+            self._crac.injectionRangeActions = list(self._crac.injectionRangeActions or []) + result.actions
+        return result
+
+    def _violation_countries(self, violated_element_ids: list[str]) -> list[str]:
+        """Countries of the first violated element found in the network (ids ordered by loading), two for a tie-line."""
+        countries = element_countries(self.iidm_network)
+        for element_id in violated_element_ids:
+            element_id = str(element_id).lstrip("_")
+            equipment = str(self._resolve_terminal_equipment(element_id) or element_id).lstrip("_")
+            if found := countries.get(re.sub(r"-Leg\d+$", "", equipment)):
+                return sorted(found)
+        return []
+
+    def process_countertrade_actions(self, instant: str = "curative", violated_element_ids: list[str] | None = None):
+        """
+        Countertrade injection range actions: one per country (RA list units, keys = share of the
+        current output in the network) and one per HVDC boundary injection.
+
+        With violated_element_ids, only the countries of the most loaded violation and their
+        neighbours in the network (neighbour_countries) are included; without a match no countertrade
+        action is added. See rao.crac.costly_ra.countertrade for the mapping rules.
+        """
+        if self.iidm_network is None:
+            logger.warning("No pypowsybl network given to the CRAC builder, no countertrade actions added")
+            return None
+        countries = set(COUNTRIES_TO_COUNTERTRADE)
+        if violated_element_ids is not None:
+            violation = self._violation_countries(violated_element_ids)
+            neighbours = neighbour_countries(self.iidm_network)
+            logger.debug(f"Neighbour countries in the network: {neighbours}")
+            countries = scope_countries(violation, COUNTRIES_TO_COUNTERTRADE, neighbours)
+            if not countries:
+                logger.warning(f"No country found for violated elements {list(violated_element_ids)}, "
+                               f"no countertrade actions added")
+                return None
+            logger.info(f"Countertrade scoped to violation countries {violation}: {sorted(countries)}")
+        result = build_countertrade_actions(NcRemedialActionRowSource(self.data).read(),
+                                            network_generators(self.iidm_network), countries,
+                                            boundary_generators=find_boundary_generators(self.iidm_network),
+                                            instant=instant)
+        logger.debug(f"Countertrade remedial actions:\n{result.summary()}")
+        if result.actions:
+            self._crac.injectionRangeActions = list(self._crac.injectionRangeActions or []) + result.actions
+        return result
 
     def _get_replaced_3w_grid_state_alteration_ids(self) -> dict[str, list[str]]:
         """Map replaced 3W transformer IDs to CRAC grid-state alteration IDs.
@@ -1278,6 +1380,49 @@ class CracBuilder:
             logger.info(f"[WORKAROUND] Remedial actions: replaced {replaced_count} 3W terminal connection actions with {created_count} leg-specific terminal connection actions"
             )
 
+    def _equipment_in_service(self) -> dict[str, bool]:
+        """
+        Equipment id (without leading '_') -> connected at all its ends in the pypowsybl network, a branch
+        disconnected at one end is out of service. In node-breaker voltage levels pypowsybl derives the terminal
+        connection from the switches, equipment behind an open breaker or disconnector is disconnected.
+        """
+        if self._in_service is None:
+            # Once per network, the CRAC is built once per contingency
+            network = self.iidm_network
+            frames = [network.get_branches(attributes=["connected1", "connected2"]),
+                      network.get_3_windings_transformers(attributes=["connected1", "connected2", "connected3"]),
+                      # Boundary lines (tie line halves), generators, loads, shunt compensators, ...
+                      network.get_injections(attributes=["connected"])]
+            self._in_service = {str(element_id).lstrip("_"): bool(connected)
+                                for frame in frames for element_id, connected in frame.all(axis=1).items()}
+        return self._in_service
+
+    def remove_ineffective_up_and_down_actions(self):
+        """
+        Of each 'upAndDown' topology action pair (reserve actions) keep the action that changes the current status
+        of its equipment: 'close' when it is out of service, 'open' when it is in service. Both are kept when their
+        equipment is not found in the pypowsybl network or is partly in service.
+        """
+        if self.iidm_network is None or not self._up_and_down_ids:
+            return
+        in_service = self._equipment_in_service()
+
+        def _ineffective(action: models.NetworkAction) -> bool:
+            terminals = action.terminalsConnectionActions or []
+            return bool(terminals) and all(in_service.get(t.networkElementId.lstrip("_")) is (t.actionType == "close")
+                                           for t in terminals)
+
+        removed = [a for a in self._crac.networkActions if a.id in self._up_and_down_ids and _ineffective(a)]
+        if not removed:
+            return
+        removed_ids = {action.id for action in removed}
+        self._crac.networkActions = [a for a in self._crac.networkActions if a.id not in removed_ids]
+        for action in removed:
+            logger.debug(f"Remedial action {action.name} ({action.id}) removed: its equipment is already "
+                         f"{'in' if action.terminalsConnectionActions[0].actionType == 'close' else 'out of'} service")
+        logger.info(f"Removed {len(removed)} 'upAndDown' topology actions not changing the status of their equipment, "
+                    f"{len(self._up_and_down_ids) - len(removed)} of {len(self._up_and_down_ids)} kept")
+
     def attach_bay_switch_actions(self):
         """
         Close the open bay switches (rao.crac.bay_switches) together with each terminals 'close' action. Equipment
@@ -1340,7 +1485,8 @@ class CracBuilder:
         Assign costs (rao.crac.costs) to all remedial actions of the CRAC: activationCost on
         network (topological) actions and injection range actions, variationCosts on range
         actions. Activation costs follow the remedial action type (cheapest first): upAndDown
-        topology actions, other network actions, topology actions leaving a substation weakly
+        topology actions putting equipment in service, then taking it out of service, other network
+        actions, topology actions leaving a substation weakly
         connected, countertrade, topology actions on boundary lines, redispatch. Without a cost config
         the built-in costs are used (only the MIN_COST objective uses costs).
         Runs after the contingencies and all remedial actions are built (weak substations are checked
@@ -1359,7 +1505,7 @@ class CracBuilder:
         else:
             boundary_line_ids = find_boundary_lines(self.iidm_network)
         network_types = network_action_types(network_actions, boundary_line_ids, self._weak_substation_actions(),
-                                             costs.activation_costs)
+                                             costs.activation_costs, up_and_down_ids=self._up_and_down_ids)
         boundary_actions = sorted(i for i, t in network_types.items() if t == "topologyBoundaryLine")
         if boundary_actions:
             logger.info(f"{len(boundary_actions)} topology actions on boundary lines: {', '.join(boundary_actions)}")
@@ -1386,6 +1532,7 @@ class CracBuilder:
 
     @performance_counter(units='seconds')
     def build_crac(self, contingency_ids: list | None = None):
+        """CRAC of the topology stage: network actions of the remedial action lists (see build_stage_cracs)."""
 
         # Initialize CRAC object
         self._crac = models.Crac()  # TODO can be replaced with separate function also need to include some general parameters
@@ -1412,6 +1559,9 @@ class CracBuilder:
             logger.info("[WORKAROUND] Applying 3w transformer replacement workaround to Remedial actions")
             self.remedial_actions_3w_workaround()
 
+        # Reserve actions: keep the 'upAndDown' action changing the equipment status
+        self.remove_ineffective_up_and_down_actions()
+
         # Equipment out by open bay switches: close them with its terminals 'close' actions
         self.attach_bay_switch_actions()
 
@@ -1422,6 +1572,64 @@ class CracBuilder:
         self.update_limits_from_network()
 
         return self.crac
+
+    def build_stage_cracs(self, stages: list[str], contingency_ids: list | None = None,
+                          violated_element_ids: list[str] | None = None, instant: str = "curative") -> dict[str, dict]:
+        """
+        One CRAC per optimization stage (rao.stages), on the same contingencies and CNECs:
+            - 'topology': the network actions (build_crac), without the boundary line actions when the 'unlimited'
+              stage is run
+            - 'countertrade', 'redispatch': only their injection range actions, scoped to the violated elements (ids
+              ordered by loading), left out without actions
+            - 'unlimited': all network actions, the redispatch actions and the countertrade actions sharing no unit
+              with them, left out when it adds no remedial action to the topology stage
+        """
+        self.build_crac(contingency_ids=contingency_ids)
+        base = self._crac
+        boundary_actions = set()
+        if "unlimited" in stages and self.iidm_network is not None:
+            boundary_actions = boundary_line_actions(base.networkActions, find_boundary_lines(self.iidm_network))
+            if boundary_actions:
+                logger.info(f"Boundary line actions only in the unlimited stage: {', '.join(sorted(boundary_actions))}")
+        network_actions = {"topology": [action for action in base.networkActions if action.id not in boundary_actions],
+                           "unlimited": base.networkActions}
+
+        cracs = {}
+        for stage in stages:
+            self._crac = base.model_copy(update={"networkActions": network_actions.get(stage, []),
+                                                 "injectionRangeActions": None}, deep=True)
+            if stage in ("redispatch", "unlimited"):
+                self.process_redispatch_actions(instant=instant, violated_element_ids=violated_element_ids)
+            if stage in ("countertrade", "unlimited"):
+                self.process_countertrade_actions(instant=instant, violated_element_ids=violated_element_ids)
+            if stage == "unlimited":
+                self._crac.injectionRangeActions = _without_shared_units(self._crac.injectionRangeActions)
+                if "topology" in stages and not boundary_actions and not self._crac.injectionRangeActions:
+                    logger.warning("No remedial actions beyond the topology stage, unlimited stage left out")
+                    continue
+            elif stage != "topology" and not self._crac.injectionRangeActions:
+                logger.warning(f"No {stage} actions for the violated elements, {stage} stage left out")
+                continue
+            self.apply_costs()
+            cracs[stage] = self.crac
+        self._crac = base
+
+        return cracs
+
+
+def _without_shared_units(actions: list[models.InjectionRangeAction] | None) -> list[models.InjectionRangeAction] | None:
+    """
+    Injection range actions without those sharing a unit with an earlier one: both would set the unit output and
+    only one can apply. Redispatch is built before countertrade, so it is kept.
+    """
+    kept, units = [], set()
+    for action in actions or []:
+        if shared := units & set(action.networkElementIdsAndKeys):
+            logger.info(f"Range action {action.id} left out, its units {sorted(shared)} are in another range action")
+            continue
+        kept.append(action)
+        units |= set(action.networkElementIdsAndKeys)
+    return kept or None
 
 
 if __name__ == '__main__':

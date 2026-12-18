@@ -110,9 +110,12 @@ def generate_sar(request: SarRequest, elastic: Elastic | None = None) -> bytes |
         logger.warning(f"No RAO results found for {request.scenario_time.isoformat()} [{request.time_horizon}-{request.run_id}]")
         return None
 
-    # Keep the latest run of each contingency and warn about failed computations
+    # Keep the latest run of each contingency, its final optimization stage (rao.stages, results stored before the
+    # stages have none), and warn about failed computations
     results = keep_latest_runs(results)
-    failed = results.loc[results["computationStatus"] == "failure", "rmq.contingency-id"].unique()
+    if "stage.final" in results.columns:
+        results = results[results["stage.final"].ne(False)]
+    failed =results.loc[results["computationStatus"] == "failure", "rmq.contingency-id"].unique()
     if len(failed):
         logger.warning(f"Optimization failed for contingencies, reported values are not optimized: {failed.tolist()}")
 
