@@ -8,8 +8,9 @@ they are built, optionally from a YAML or JSON file keyed by remedial action id 
 
 Activation costs follow the remedial action type (see network_action_types and injection_range_action_types),
 cheapest first:
-    topologyUpAndDown < networkAction < topologyWeakSubstation < countertrade < topologyBoundaryLine < redispatch
-The countertrade and redispatch types apply to the CRAC injection range actions, which are built separately.
+    enableTopologyUpAndDown < disableTopologyUpAndDown < networkAction < topologyWeakSubstation < countertrade
+    < topologyBoundaryLine < redispatch
+The countertrade and redispatch types apply to the CRAC injection range actions (rao.crac.costly_ra).
 
     activationCosts:                      # per type, overrides ACTIVATION_COST_BY_TYPE
       redispatch: 1000.0
@@ -45,7 +46,9 @@ DEFAULT_VARIATION_COST = 1.0
 
 # Activation cost per remedial action type, the order sets which actions the RAO prefers.
 ACTIVATION_COST_BY_TYPE = {
-    "topologyUpAndDown": 1.0,   # topology action with an 'upAndDown' range (id and id + OPPOSITE_DIRECTION_SUFFIX)
+    # Reserve actions: topology actions with an 'upAndDown' range (id and id + OPPOSITE_DIRECTION_SUFFIX)
+    "enableTopologyUpAndDown": 1.0,   # puts equipment in service ('close')
+    "disableTopologyUpAndDown": 5.0,  # takes equipment out of service ('open')
     "networkAction": 10.0,      # other network actions
     "topologyWeakSubstation": 50.0,  # topology action leaving a substation on <= 1 line, see network_action_types()
     "countertrade": 100.0,      # injection range actions, see is_countertrade()
@@ -54,7 +57,7 @@ ACTIVATION_COST_BY_TYPE = {
 }
 # Suffix of the opposite network action created for 'upAndDown' topology actions (CracBuilder)
 OPPOSITE_DIRECTION_SUFFIX = "-opposite-direction"
-# Id prefix the countertrade injection range actions must carry (CT_<country>, CT_HVDC_<link>)
+# Id prefix of the countertrade injection range actions (rao.crac.costly_ra.countertrade)
 COUNTERTRADE_PREFIX = "CT_"
 
 _ACTION_KEYS = {"activationCost", "variationCosts"}
@@ -189,9 +192,18 @@ def is_countertrade(action: BaseModel) -> bool:
     return action.id.startswith(COUNTERTRADE_PREFIX)
 
 
+def boundary_line_actions(actions: list[BaseModel], boundary_line_ids: Iterable[str]) -> set[str]:
+    """Ids of the network actions opening or closing a boundary line (boundary_line_ids, compared without leading '_')."""
+    boundary_line_ids = {element_id.lstrip("_") for element_id in boundary_line_ids}
+    return {action.id for action in actions
+            if any(terminal.networkElementId.lstrip("_") in boundary_line_ids
+                   for terminal in getattr(action, "terminalsConnectionActions", None) or [])}
+
+
 def network_action_types(actions: list[BaseModel], boundary_line_ids: Iterable[str] = (),
                          weak_substation_action_ids: Iterable[str] = (),
-                         activation_costs: dict[str, float] | None = None) -> dict[str, str]:
+                         activation_costs: dict[str, float] | None = None,
+                         up_and_down_ids: Iterable[str] = ()) -> dict[str, str]:
     """
     Per network action, the first that applies:
         - 'topologyBoundaryLine': opens or closes a boundary line (boundary_line_ids, compared without leading '_'),
@@ -199,25 +211,28 @@ def network_action_types(actions: list[BaseModel], boundary_line_ids: Iterable[s
         - 'topologyWeakSubstation': leaves a substation weakly connected (weak_substation_action_ids, see
           rao.crac.substation_security)
           When both apply, the type with the higher cost in activation_costs (default ACTIVATION_COST_BY_TYPE) wins
-        - 'topologyUpAndDown': both actions of an 'upAndDown' topology action pair
+        - 'enableTopologyUpAndDown' / 'disableTopologyUpAndDown': an action of an 'upAndDown' topology action pair
+          (up_and_down_ids, the pair may be left with one action) closing / opening its equipment
         - 'networkAction': other network actions
     """
     activation_costs = activation_costs or ACTIVATION_COST_BY_TYPE
-    boundary_line_ids = {element_id.lstrip("_") for element_id in boundary_line_ids}
+    boundary_actions = boundary_line_actions(actions, boundary_line_ids)
     weak_substation_action_ids = set(weak_substation_action_ids)
+    up_and_down_ids = set(up_and_down_ids)
     ids = {action.id for action in actions}
 
     def _type(action: BaseModel) -> str:
-        terminals = getattr(action, "terminalsConnectionActions", None) or []
         specific = []
-        if any(terminal.networkElementId.lstrip("_") in boundary_line_ids for terminal in terminals):
+        if action.id in boundary_actions:
             specific.append("topologyBoundaryLine")
         if action.id in weak_substation_action_ids:
             specific.append("topologyWeakSubstation")
         if specific:
             return max(specific, key=lambda action_type: activation_costs[action_type])
-        if action.id.endswith(OPPOSITE_DIRECTION_SUFFIX) or f"{action.id}{OPPOSITE_DIRECTION_SUFFIX}" in ids:
-            return "topologyUpAndDown"
+        if (action.id in up_and_down_ids or action.id.endswith(OPPOSITE_DIRECTION_SUFFIX)
+                or f"{action.id}{OPPOSITE_DIRECTION_SUFFIX}" in ids):
+            closes = any(t.actionType == "close" for t in getattr(action, "terminalsConnectionActions", None) or [])
+            return "enableTopologyUpAndDown" if closes else "disableTopologyUpAndDown"
         return "networkAction"
 
     return {action.id: _type(action) for action in actions}

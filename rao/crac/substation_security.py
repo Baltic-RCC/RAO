@@ -109,7 +109,7 @@ def weak_substation_actions(crac, topology: SubstationLines) -> dict[str, dict[s
             if weakened:
                 flagged[action.id] = weakened
                 left = {topology.names.get(s) or s: n for s, n in weakened.items()}
-                logger.info(f"Remedial action {action.name} ({action.id}) weakens substations, "
+                logger.debug(f"Remedial action {action.name} ({action.id}) weakens substations, "
                             f"lines >= {topology.min_kv:g} kV left: {left}")
                 break
     return flagged

@@ -88,6 +88,29 @@ def build_applied_actions(rao_results: dict, crac: dict) -> list[dict]:
             )
             applied_actions.append(entry)
 
+    # Range actions (redispatch, countertrade): one entry per activated state, with the optimized set-point
+    crac_range_actions = {a['id']: a for a in crac.get('injectionRangeActions') or []}
+    for action_result in rao_results.get('rangeActionResults', []):
+        action_id = action_result.get('rangeActionId')
+        crac_action = crac_range_actions.get(action_id, {})
+        for state in (action_result.get('activatedStates') or []):
+            entry = {
+                'id': action_id,
+                'name': crac_action.get('name'),
+                'operator': crac_action.get('operator'),
+                'instant': state.get('instant'),
+                'contingencyId': state.get('contingency'),
+                'elementaryType': 'injectionRange',
+                'networkElementIds': list(crac_action.get('networkElementIdsAndKeys') or {}),
+                'initialSetpoint': action_result.get('initialSetpoint'),
+                'setpoint': state.get('setpoint'),
+            }
+            entry['label'] = " | ".join(
+                str(part) for part in (entry['name'] or action_id, entry['instant'], entry['setpoint'])
+                if part is not None
+            )
+            applied_actions.append(entry)
+
     return applied_actions
 
 

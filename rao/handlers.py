@@ -19,6 +19,7 @@ from rao.parameters.manager import LoadflowSettingsManager
 from rao.parameters.profiles import OBJECTIVE_OVERRIDES, RAO_PROFILES
 from rao.optimizer import Optimizer
 from rao.settings import RaoHandlerSettings
+from rao.stages import final_stage, overload_left, solved
 from rao.voltage_monitoring import build_applied_actions
 from rao.find_low_impedance_gap import find_threshold_gap_branches, zero_out
 from rao.voltage_monitoring import build_voltage_documents
@@ -184,9 +185,11 @@ class HandlerVirtualOperator:
         )
 
         logger.info(f"Loading network model to pypowsybl")
-        self.network = pypowsybl.network.load_from_binary_buffer(
-            buffer=network_object,
-            parameters=lf_settings_manager.config['CGMES_IMPORT_PARAMETERS'])
+        import_parameters = dict(lf_settings_manager.config['CGMES_IMPORT_PARAMETERS'])
+        if "countertrade" in conf.rao_stages:
+            # HVDC countertrade acts on the boundary generators created by this import option
+            import_parameters["iidm.import.cgmes.convert-boundary"] = "True"
+        self.network = pypowsybl.network.load_from_binary_buffer(buffer=network_object, parameters=import_parameters)
 
         # TODO Temporary: Replace 3w transformers with 3 x 2w transformers in the network
         three_w_trafos = self.network.get_3_windings_transformers()
@@ -246,7 +249,8 @@ class HandlerVirtualOperator:
         crac_costs = CostConfig.from_file(conf.crac_costs_path) if conf.crac_costs_path else None
         weak_substation_min_kv = conf.crac_weak_substation_min_kv if conf.crac_weak_substation_check else None
         crac_service = CracBuilder(data=input_files_data, network=network_triplets, workaround=workaround_ctx,
-                                   costs=crac_costs, iidm_network=self.network, weak_substation_min_kv=weak_substation_min_kv)
+                                   costs=crac_costs, iidm_network=self.network,
+                                   weak_substation_min_kv=weak_substation_min_kv)
         crac_service.get_limits()  # get limits from model and store in CRAC service object
 
         # Store prepared network (with workarounds applied) so optimizer workers do not repeat them
@@ -258,26 +262,36 @@ class HandlerVirtualOperator:
                                                      bucket_name=conf.s3_prepared_model_bucket,
                                                      metadata=properties.headers)
 
-        # Build CRAC per contingency and publish one optimization task for each
+        # Build CRACs per contingency (one per optimization stage) and publish one optimization task for each
         contingencies = violations.groupby("ContingencyPowerFlowResult.Contingency")
         rmq_channel = kwargs.get('channel')
         for mrid, data in contingencies:
             logger.info(f"Processing contingency: {mrid} with {len(data)} violations")
             logger.info(f"Violations on network elements: {data['PowerFlowResult.EquipmentName'].to_list()}")
 
-            crac = crac_service.build_crac(contingency_ids=[mrid])
-            crac_object = BytesIO(json.dumps(crac, ensure_ascii=False, indent=2).encode('utf-8'))
-            crac_object.name = f"{conf.s3_crac_prefix}/CRAC_{file_prefix}_CO_{mrid}.json"
-            self.object_storage.s3_service.upload_object(file_path_or_file_object=crac_object,
-                                                         bucket_name=conf.s3_crac_bucket,
-                                                         metadata=properties.headers)
+            # Violated elements, most loaded first: redispatch (countertrade) is scoped to their TSO (countries)
+            violated_element_ids = data.sort_values("PowerFlowResult.value", ascending=False, key=pd.to_numeric)[
+                "PowerFlowResult.ACDCTerminal"].astype(str).tolist()
+            cracs = crac_service.build_stage_cracs(stages=conf.rao_stages, contingency_ids=[mrid],
+                                                   violated_element_ids=violated_element_ids)
+            if not cracs:
+                logger.warning(f"No optimization stage with remedial actions for contingency: {mrid}, not optimized")
+                continue
+            stages = []
+            for stage, crac in cracs.items():
+                crac_object = BytesIO(json.dumps(crac, ensure_ascii=False, indent=2).encode('utf-8'))
+                crac_object.name = f"{conf.s3_crac_prefix}/CRAC_{file_prefix}_CO_{mrid}_{stage}.json"
+                self.object_storage.s3_service.upload_object(file_path_or_file_object=crac_object,
+                                                             bucket_name=conf.s3_crac_bucket,
+                                                             metadata=properties.headers)
+                stages.append({'name': stage, 'crac_reference': crac_object.name})
 
             task = {
                 'contingency_id': mrid,
                 'network_bucket': conf.s3_prepared_model_bucket,
                 'network_reference': network_prepared.name,
                 'crac_bucket': conf.s3_crac_bucket,
-                'crac_reference': crac_object.name,
+                'stages': stages,
                 'loadflow_settings': _loadflow_settings_key,
                 'violation_terminals': data['PowerFlowResult.ACDCTerminal'].astype(str).tolist(),
             }
@@ -291,7 +305,7 @@ class HandlerVirtualOperator:
                                       exchange="",
                                       routing_key=conf.rmq_queue_out,
                                       properties=pika.BasicProperties(headers=headers, delivery_mode=2))
-            logger.info(f"Optimization task published for contingency: {mrid}")
+            logger.info(f"Optimization task published for contingency: {mrid}, stages: {list(cracs)}")
 
         logger.success(f"Message handling completed, published {contingencies.ngroups} optimization tasks")
 
@@ -345,7 +359,7 @@ class HandlerOptimizer:
         return optimizer, profile, settings
 
     def map_substations_to_results(self, results: pd.DataFrame):
-        identifiables = self.network.get_identifiables(id=results['cnec.networkElementId'].to_list())
+        identifiables = self.network.get_identifiables(id=results['cnec.networkElementId'].unique().tolist())
         elements = []
         for type, gdf in identifiables.groupby('type'):
             single_type_df = self.network.get_elements(element_type=getattr(pypowsybl.network.ElementType, type),
@@ -355,7 +369,8 @@ class HandlerOptimizer:
         if elements:
             elements = pd.concat(elements)
 
-        elements["voltage_level_id"] = elements["voltage_level_id"].combine_first(elements["voltage_level1_id"])
+        voltage_level_ids = elements.reindex(columns=["voltage_level_id", "voltage_level1_id"])
+        elements["voltage_level_id"] = voltage_level_ids["voltage_level_id"].combine_first(voltage_level_ids["voltage_level1_id"])
         voltage_levels = self.network.get_voltage_levels(all_attributes=True).rename(
             columns={"name": "voltage_level_name"})
         substations = self.network.get_substations(all_attributes=True).rename(columns={"name": "substation_name"})
@@ -409,26 +424,26 @@ class HandlerOptimizer:
         # Normalize thresholds
         results = pd.json_normalize(results.explode("cnec.thresholds").to_dict('records'))
 
-        # Explode and flatten network actions
-        ## Check if there are any actions received from optimizer
-        _optimized_actions_flag = bool(actions.apply(lambda col: col.map(lambda x: x != [])).values.any())
-        if _optimized_actions_flag:
-            actions = pd.json_normalize(actions['networkActionResults'].explode())
-            actions = pd.json_normalize(actions.explode("activatedStates").to_dict("records"))
-
+        # Flatten network and range actions (redispatch, countertrade), one row per (action, activated state)
+        actions = pd.json_normalize([
+            {**action, 'actionId': action.get('networkActionId') or action.get('rangeActionId'), 'activatedStates': state}
+            for column in _cols_to_pop for row in actions[column] for action in (row or [])
+            for state in (action.get('activatedStates') or [])
+        ])
+        if not actions.empty:
             # Combine dataframes
             results = results.merge(actions,
                                     how='left',
                                     left_on=["cnec.instant", "cnec.contingencyId"],
                                     right_on=["activatedStates.instant", "activatedStates.contingency"])
 
-            # Map network action data
-            action_df = pd.DataFrame(self.crac['networkActions'])
+            # Map network and injection range action data
+            action_df = pd.DataFrame(self.crac.get('networkActions', []) + (self.crac.get('injectionRangeActions') or []))
             if not action_df.empty:
                 action_df.columns = [f"action.{col}" for col in action_df.columns]
                 results = results.merge(action_df,
                                         how='left',
-                                        left_on='networkActionId',
+                                        left_on='actionId',
                                         right_on='action.id').drop(columns='action.id')
 
         # TODO - explode by optimized network actions
@@ -463,9 +478,82 @@ class HandlerOptimizer:
             index=conf.elastic_voltage_results_index,
             json_message_list=results,
             id_from_metadata=True,
-            id_metadata_list=['@time_horizon', '@scenario_timestamp', 'cnec_id', 'limit_type'],
+            id_metadata_list=['@time_horizon', '@scenario_timestamp', 'cnec_id', 'limit_type', '@stage'],
             hashing=True,
         )
+
+    def run_stages(self, task: dict, loadflow_parameters) -> list[dict]:
+        """Run the optimization stages of the task in order (rao.stages) until one leaves no overload.
+
+        Returns the stages with results: stage number and name, CRAC, optimizer, RAO settings and results.
+        """
+        # Tasks published before the optimization stages have a single CRAC
+        stages = task.get('stages') or [{'name': 'topology', 'crac_reference': task['crac_reference']}]
+        runs = []
+        for number, stage in enumerate(stages, start=1):
+            logger.info(f"Optimization stage {number}/{len(stages)}: {stage['name']}")
+            crac_object = self._download(task['crac_bucket'], stage['crac_reference'])
+            optimizer, profile, settings = self.optimize(crac_object=crac_object,
+                                                         loadflow_parameters=loadflow_parameters)
+            if optimizer.results is None:
+                logger.error(f"Optimizer has no results for stage: {stage['name']}")
+                continue
+
+            rao_results = optimizer.results.to_json()
+            runs.append({'number': number, 'name': stage['name'], 'crac': json.loads(crac_object.getvalue()),
+                         'optimizer': optimizer, 'settings': settings, 'results': rao_results})
+            if solved(rao_results):
+                logger.info(f"Stage {stage['name']} left no overload")
+                break
+            logger.warning(f"Stage {stage['name']} left an overload of {overload_left(rao_results)} "
+                           f"(computation status: {rao_results['computationStatus']})")
+
+        return runs
+
+    def publish_stage(self, run: dict, stage: dict, headers: dict, violation_terminals: list):
+        """Post-process the RAO result of one stage and send it to Elastic, every document tagged with the stage."""
+        self.crac = run['crac']
+        rao_results = run['results']
+        if not rao_results['networkActionResults'] and not rao_results['rangeActionResults']:
+            logger.warning(f"No possible actions proposed by optimizer in stage: {stage['name']}")
+        for optimized_action in rao_results['networkActionResults']:
+            logger.info(f"Optimized network action: {optimized_action}")
+        for optimized_action in rao_results['rangeActionResults']:
+            logger.info(f"Optimized range action: {optimized_action}")
+
+        logger.info(f"Post-processing results of stage: {stage['name']}")
+        results = self.post_process_results(results=pd.json_normalize(rao_results))
+
+        # Strip -Leg1/Leg2 from the 2w trafo CNECs that were replaced with the 3w-2w workaround
+        violation_ids = {f"_{terminal}" for terminal in violation_terminals}
+        base_element_ids = results["cnec.networkElementId"].astype(str).str.replace(r'-Leg\d+$', '', regex=True)
+
+        # Flag CNECs which were identified as violations from received SAR profile
+        results['cnec.sourceViolation'] = base_element_ids.isin(violation_ids)
+
+        # Include message properties, optimization main relevant settings and the stage as meta
+        results['rmq'] = [headers] * len(results)
+        results['settings'] = [run['settings'].profile] * len(results)
+        results['stage'] = [stage] * len(results)
+
+        # Send results to Elastic
+        self.publish_flow_results_to_elastic(results=results)
+
+        # Voltage monitoring results to Elastic
+        optimizer = run['optimizer']
+        if optimizer.voltage_monitoring_results is not None:
+            voltage_results = optimizer.voltage_monitoring_results.get_voltage_cnec_results()
+            if not voltage_results.empty:
+                applied_actions = build_applied_actions(rao_results=rao_results, crac=self.crac)
+                voltage_docs = build_voltage_documents(voltage_results=voltage_results,
+                                                       crac=self.crac,
+                                                       network=self.network,
+                                                       headers=headers,
+                                                       applied_actions=applied_actions)
+                for doc in voltage_docs:
+                    doc['stage'] = stage
+                    doc['@stage'] = stage['name']  # document id, the stages do not overwrite each other
+                self.publish_voltage_results_to_elastic(results=voltage_docs)
 
     @performance_counter(units='seconds')
     def handle(self, message: bytes, properties: object, **kwargs):
@@ -483,11 +571,9 @@ class HandlerOptimizer:
             })
         logger.info(f"Optimizing contingency: {contingency_id} (batch {headers.get('batch-id')})")
 
-        # Load prepared network and CRAC built by the virtual operator
+        # Load prepared network built by the virtual operator, every RAO resets it to its initial state
         self.network = pypowsybl.network.load_from_binary_buffer(
             buffer=self._download(task['network_bucket'], task['network_reference']))
-        crac_object = self._download(task['crac_bucket'], task['crac_reference'])
-        self.crac = json.loads(crac_object.getvalue())
 
         lf_settings_manager = LoadflowSettingsManager(
             elastic_server=self.object_storage.elastic_service.server,
@@ -495,51 +581,18 @@ class HandlerOptimizer:
             settings_keyword=task['loadflow_settings'],
         )
 
-        optimizer, profile, settings = self.optimize(
-            crac_object=crac_object,
-            loadflow_parameters=lf_settings_manager.build_pypowsybl_parameters())
-
-        if optimizer.results is None:
+        runs = self.run_stages(task=task, loadflow_parameters=lf_settings_manager.build_pypowsybl_parameters())
+        if not runs:
             logger.error(f"Optimizer has no results for contingency: {contingency_id}")
             return message, properties
 
-        rao_results = optimizer.results.to_json()
-        if not rao_results['networkActionResults'] and not rao_results['rangeActionResults']:
-            logger.warning(f"No possible actions proposed by optimizer")
-        for optimized_action in rao_results['networkActionResults']:
-            logger.info(f"Optimized network action: {optimized_action}")
-        for optimized_action in rao_results['rangeActionResults']:
-            logger.info(f"Optimized range action: {optimized_action}")
-
-        # Post-process the RAO result of one contingency and send it to Elastic
-        logger.info(f"Post-processing results")
-        results = self.post_process_results(results=pd.json_normalize(rao_results))
-
-        # Strip -Leg1/Leg2 from the 2w trafo CNECs that were replaced with the 3w-2w workaround
-        violation_ids = {f"_{terminal}" for terminal in violation_terminals}
-        base_element_ids = results["cnec.networkElementId"].astype(str).str.replace(r'-Leg\d+$', '', regex=True)
-
-        # Flag CNECs which were identified as violations from received SAR profile
-        results['cnec.sourceViolation'] = base_element_ids.isin(violation_ids)
-
-        # Include message properties and optimization main relevant settings as meta
-        results['rmq'] = [headers] * len(results)
-        results['settings'] = [settings.profile] * len(results)
-
-        # Send results to Elastic
-        self.publish_flow_results_to_elastic(results=results)
-
-        # Voltage monitoring results to Elastic
-        if optimizer.voltage_monitoring_results is not None:
-            voltage_results = optimizer.voltage_monitoring_results.get_voltage_cnec_results()
-            if not voltage_results.empty:
-                applied_actions = build_applied_actions(rao_results=rao_results, crac=self.crac)
-                voltage_docs = build_voltage_documents(voltage_results=voltage_results,
-                                                       crac=self.crac,
-                                                       network=self.network,
-                                                       headers=headers,
-                                                       applied_actions=applied_actions)
-                self.publish_voltage_results_to_elastic(results=voltage_docs)
+        # Send every stage to Elastic, the final one is the stage with the least overload left
+        final = final_stage([run['results'] for run in runs])
+        logger.info(f"Final optimization stage: {runs[final]['name']}")
+        for index, run in enumerate(runs):
+            stage = {'number': run['number'], 'name': run['name'], 'solved': solved(run['results']),
+                     'final': index == final, 'overload': overload_left(run['results'])}
+            self.publish_stage(run=run, stage=stage, headers=headers, violation_terminals=violation_terminals)
 
         logger.success(f"Optimization handling completed for contingency: {contingency_id}")
 
@@ -557,9 +610,10 @@ if __name__ == '__main__':
         "sender": "TSOX",
         "senderApplication": "APPX",
         "service": "INPUT-DATA",
-        "scenario-time": datetime(2026, 9, 23, 22, 30),
+        "scenario-time": "2026-11-30T22:30:00",
         "time-horizon": "ID",
-        "content-reference": "EMFOS/RMM/ID/RMM_15_002_20260923T2030Z_BA_44a93f61-0158-483d-8cfc-dfe8959099ec.zip",
+        "loadflow-settings": "BA_DEFAULT",
+        "content-reference": "OPI/WK/OPI_RMM_WK_003_20261204T0930Z_BA_dfe478cf-3375-4434-8660-a7d0b5cb4c05.zip",
     }
     properties = pika.BasicProperties(
         content_type='application/octet-stream',
@@ -569,12 +623,23 @@ if __name__ == '__main__':
         timestamp=1747208205,
         headers=headers,
     )
-    with open(r"C:\Users\lukas.navickas\Documents\test_data_rao\SAR_20260923T2230_ID.xml", "rb") as file:
+    with open(r"C:\Users\lukas.navickas\Documents\test_data_rao\opi\SAR_20261204T0930Z_WK_3_76328926-a1b5-41ee-b6d8-11f1b416f361(1).xml", "rb") as file:
         file_bytes = file.read()
 
     # Create instance
-    service = HandlerVirtualOperator()
-    result = service.handle(message=file_bytes, properties=properties)
+    class LocalChannel:
+        def __init__(self):
+            self.published = []
+
+        def basic_publish(self, body, exchange, routing_key, properties):
+            self.published.append((body, properties))
+
+    channel = LocalChannel()
+    HandlerVirtualOperator().handle(message=file_bytes, properties=properties, channel=channel)
+
+    optimizer = HandlerOptimizer()
+    for body, task_properties in channel.published: #add [:1] to optimize only first contingency of SAR
+        optimizer.handle(message=body, properties=task_properties)
 
     # Test input data
     # contingencies = r"../test-data/TC1_contingencies.xml"
