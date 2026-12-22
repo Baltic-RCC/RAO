@@ -138,10 +138,10 @@ Settings (`rao/settings.py`, see `config/.example.env`):
 
 Tests: `uv run pytest tests/test_crac_costs.py tests/test_substation_security.py`.
 
-# Manual remedial action validation (Jenkins)
+# Manual remedial action validation
 
 Checks whether one proposed curative remedial action, or a few, fix the violation of one contingency of a past CSA
-run. The Jenkins job runs `scripts/manual_rao.py`: it downloads the archived SAR of the run and re-publishes it
+run. A parametrized job runs `scripts/manual_rao.py`: it downloads the archived SAR of the run and re-publishes it
 unchanged to `rao.violations`, with the headers `manual-contingency-id`, `manual-ra-ids` and
 `trigger=manual-validation`. RAO prepares the network as usual and runs a restricted optimization of that contingency:
 the topology stage only, with only the selected network actions (TopologyAction, ShuntCompensatorModification), as
@@ -150,14 +150,14 @@ for being far from the most limiting element. RAO is not forced to apply them: w
 Under the MIN_COST objective their cost (`CRAC_COSTS_PATH`) counts too. SAR generation (`rao/sar.py`) leaves these
 runs out.
 
-Jenkins parameters (freestyle job): `SAR_REFERENCE` (archived SAR as exported by CSA, `CSA/{ID|1D}/yyyymmdd/SAR_...xml`,
+Job parameters: `SAR_REFERENCE` (archived SAR as exported by CSA, `CSA/{ID|1D}/yyyymmdd/SAR_...xml`,
 read from bucket `opde-confidential-analyses`, `SAR_BUCKET` in the script), `CONTENT_REFERENCE` (CGM), `SCENARIO_TIME`
 (ISO, UTC), `TIME_HORIZON` (choice `ID`, `1D`), `RUN_ID`, `CONTINGENCY_ID`
 (contingency mRID), `RA_MRIDS` (comma separated GridStateAlterationRemedialAction mRIDs) and optional
-`LOADFLOW_SETTINGS`. Credentials as environment variables from the Jenkins credentials store: `MINIO_SERVER`,
-`MINIO_USERNAME`, `MINIO_PASSWORD`, `RMQ_SERVER`, `RMQ_PORT`, `RMQ_VHOST`, `RMQ_USERNAME`, `RMQ_PASSWORD`.
-The user (`username` header) is `--username`, else `BUILD_USER_ID` or `BUILD_USER` (build user vars plugin), else the
-system user.
+`LOADFLOW_SETTINGS`. Credentials as environment variables injected by the job: `MINIO_SERVER`, `MINIO_USERNAME`,
+`MINIO_PASSWORD`, `RMQ_SERVER`, `RMQ_PORT`, `RMQ_VHOST`, `RMQ_USERNAME`, `RMQ_PASSWORD`.
+The user (`username` header) is `--username`, e.g. the user who started the job, else the system user running the
+script.
 
 Shell step, versions as in `uv.lock`:
 

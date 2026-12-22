@@ -44,8 +44,8 @@ TRIGGER = "manual-validation"
 SOURCE_MODULE = "rao-manual-validation"
 # Bucket of the SAR profiles archived by CSA, the SAR reference is the object name in it as exported by CSA
 SAR_BUCKET = "opde-confidential-analyses"
-# Jenkins build user (build user vars plugin) first, then the user running the script
-USERNAME_VARIABLES = ("BUILD_USER_ID", "BUILD_USER", "USERNAME", "USER")
+# User running the script, when no --username is given
+USERNAME_VARIABLES = ("USERNAME", "USER")
 
 
 def parse_scenario_time(value: str) -> str:
@@ -160,10 +160,10 @@ def main():
 
 if __name__ == "__main__":
     if len(sys.argv) == 1:
-        # Local run emulating the parametrized Jenkins job: fill in the job parameters, each is passed as the argument
-        # of the same name (SAR_REFERENCE -> --sar-reference), empty ones are left out. Credentials (MINIO_*, RMQ_*)
-        # come from the environment or config/.env. Publishes for real, RAO optimizes the message
-        jenkins_parameters = {
+        # Local run emulating the parametrized job: fill in the job parameters, each is passed as the argument of the
+        # same name (SAR_REFERENCE -> --sar-reference), empty ones are left out. Credentials (MINIO_*, RMQ_*) come
+        # from the environment or config/.env. Publishes for real, RAO optimizes the message
+        job_parameters = {
             "SAR_REFERENCE": "CSA/ID/20261130/SAR_20261130_ID_09_<uuid>.xml",  # as exported by CSA, bucket SAR_BUCKET
             "CONTENT_REFERENCE": "<CGM content reference>",
             "SCENARIO_TIME": "2026-11-30T22:30:00Z",
@@ -172,10 +172,10 @@ if __name__ == "__main__":
             "CONTINGENCY_ID": "<contingency mRID>",
             "RA_MRIDS": "<RA mRID 1>,<RA mRID 2>",
             "LOADFLOW_SETTINGS": "",  # optional, the RAO default when empty
-            "USERNAME": "",  # optional, default from BUILD_USER_ID, BUILD_USER, USERNAME, USER
+            "USERNAME": "",  # optional, default the system user (USERNAME, USER)
             "QUEUE": "",  # optional, default rao.violations
         }
-        for name, value in jenkins_parameters.items():
+        for name, value in job_parameters.items():
             if value:
                 sys.argv += [f"--{name.lower().replace('_', '-')}", value]
     main()
