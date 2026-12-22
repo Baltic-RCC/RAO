@@ -13,7 +13,7 @@ from common.object_storage import ObjectStorage, conf
 from common.decorators import performance_counter
 from rao.crac.builder import CracBuilder
 from rao.crac.context import CracWorkaroundContext
-from rao.crac.costs import CostConfig
+from rao.crac.costs import CostConfig, OPPOSITE_DIRECTION_SUFFIX
 from rao.parameters.manager import RaoSettingsManager
 from rao.parameters.manager import LoadflowSettingsManager
 from rao.parameters.profiles import OBJECTIVE_OVERRIDES, RAO_PROFILES
@@ -26,6 +26,42 @@ from rao.voltage_monitoring import build_voltage_documents
 from loguru import logger
 
 conf = RaoHandlerSettings()
+
+# Manual remedial action validation (scripts/manual_rao.py): RMQ headers of the re-published SAR
+MANUAL_RA_IDS_HEADER = "manual-ra-ids"
+MANUAL_CONTINGENCY_HEADER = "manual-contingency-id"
+TOPOLOGY_SEARCH_TREE = "extensions.open-rao-search-tree-parameters.topological-actions-optimization"
+
+
+def manual_ra_ids(headers: dict) -> list[str]:
+    """Remedial action mRIDs selected for manual validation (comma separated header), empty when not a manual run."""
+    value = (headers or {}).get(MANUAL_RA_IDS_HEADER) or ""
+    return list(dict.fromkeys(i.strip() for i in str(value).split(",") if i.strip()))
+
+
+def violations_of_contingency(violations: pd.DataFrame, contingency_id: str) -> pd.DataFrame:
+    """Violations of one contingency, none when the SAR has no contingency results."""
+    column = "ContingencyPowerFlowResult.Contingency"
+    if column not in violations.columns:
+        return violations.iloc[0:0]
+    return violations[violations[column].astype(str).str.strip() == contingency_id.strip()]
+
+
+def missing_remedial_actions(crac: dict | None, ra_ids: list[str]) -> list[str]:
+    """Selected remedial action mRIDs without a network action in the CRAC. The opposite direction action of an
+    'upAndDown' pair counts, remove_ineffective_up_and_down_actions() can keep only that one."""
+    action_ids = {action["id"] for action in (crac or {}).get("networkActions", [])}
+    return [i for i in ra_ids if i not in action_ids and f"{i}{OPPOSITE_DIRECTION_SUFFIX}" not in action_ids]
+
+
+def manual_validation_overrides(headers: dict) -> dict:
+    """RAO parameter overrides of a manual validation: the curative search tree can combine all selected remedial
+    actions and none is skipped for being far from the most limiting element. Empty when not a manual run."""
+    ra_ids = manual_ra_ids(headers)
+    if not ra_ids:
+        return {}
+    return {f"{TOPOLOGY_SEARCH_TREE}.max-curative-search-tree-depth": len(ra_ids),
+            f"{TOPOLOGY_SEARCH_TREE}.skip-actions-far-from-most-limiting-element": False}
 
 
 class HandlerVirtualOperator:
@@ -126,6 +162,17 @@ class HandlerVirtualOperator:
             })
         logger.info(f"Handling message with id: {message_id}")
 
+        # Manual remedial action validation: only the selected remedial actions, curative on one contingency
+        ra_ids = manual_ra_ids(properties.headers)
+        manual_contingency_id = str(properties.headers.get(MANUAL_CONTINGENCY_HEADER) or "").strip()
+        if ra_ids:
+            logger.info(f"Manual remedial action validation by {properties.headers.get('username', 'unknown')}: "
+                        f"contingency {manual_contingency_id or '<missing>'}, remedial actions {', '.join(ra_ids)}")
+            if not manual_contingency_id:
+                logger.error(f"Manual validation message has no '{MANUAL_CONTINGENCY_HEADER}' header, "
+                             f"exiting VirtualOperator process")
+                return message, properties
+
         # Get metadata from properties
         self.scenario_timestamp = getattr(properties, 'headers').get('scenario-time', datetime.now(timezone.utc))
         if isinstance(self.scenario_timestamp, str):
@@ -152,6 +199,14 @@ class HandlerVirtualOperator:
                 violations = violations[violations['PowerFlowResult.valueA'].notna()]
             else:
                 violations = pd.DataFrame()
+
+        # Manual validation optimizes only the selected contingency, before the contingency count check
+        if ra_ids:
+            violations = violations_of_contingency(violations, manual_contingency_id)
+            if violations.empty:
+                logger.error(f"Manual contingency {manual_contingency_id} has no relevant violations in the SAR, "
+                             f"exiting VirtualOperator process")
+                return message, properties
 
         # Exit if there is no relevant violations
         if violations.empty:
@@ -250,7 +305,8 @@ class HandlerVirtualOperator:
         weak_substation_min_kv = conf.crac_weak_substation_min_kv if conf.crac_weak_substation_check else None
         crac_service = CracBuilder(data=input_files_data, network=network_triplets, workaround=workaround_ctx,
                                    costs=crac_costs, iidm_network=self.network,
-                                   weak_substation_min_kv=weak_substation_min_kv)
+                                   weak_substation_min_kv=weak_substation_min_kv,
+                                   remedial_action_ids=set(ra_ids) or None)
         crac_service.get_limits()  # get limits from model and store in CRAC service object
 
         # Store prepared network (with workarounds applied) so optimizer workers do not repeat them
@@ -262,7 +318,9 @@ class HandlerVirtualOperator:
                                                      bucket_name=conf.s3_prepared_model_bucket,
                                                      metadata=properties.headers)
 
-        # Build CRACs per contingency (one per optimization stage) and publish one optimization task for each
+        # Build CRACs per contingency (one per optimization stage) and publish one optimization task for each.
+        # Manual validation runs the topology stage only, the import above stays as configured by RAO_STAGES
+        rao_stages = ["topology"] if ra_ids else conf.rao_stages
         contingencies = violations.groupby("ContingencyPowerFlowResult.Contingency")
         rmq_channel = kwargs.get('channel')
         for mrid, data in contingencies:
@@ -272,8 +330,14 @@ class HandlerVirtualOperator:
             # Violated elements, most loaded first: redispatch (countertrade) is scoped to their TSO (countries)
             violated_element_ids = data.sort_values("PowerFlowResult.value", ascending=False, key=pd.to_numeric)[
                 "PowerFlowResult.ACDCTerminal"].astype(str).tolist()
-            cracs = crac_service.build_stage_cracs(stages=conf.rao_stages, contingency_ids=[mrid],
+            cracs = crac_service.build_stage_cracs(stages=rao_stages, contingency_ids=[mrid],
                                                    violated_element_ids=violated_element_ids)
+            if ra_ids and (missing := missing_remedial_actions(cracs.get("topology"), ra_ids)):
+                logger.error(f"Manual validation remedial actions not in the CRAC of contingency {mrid}: "
+                             f"{', '.join(missing)}. Possible reasons: not in the remedial action lists of the "
+                             f"scenario time, costly or unsupported alteration type, equipment not in the network "
+                             f"model, or all its actions dropped. No optimization task published")
+                return message, properties
             if not cracs:
                 logger.warning(f"No optimization stage with remedial actions for contingency: {mrid}, not optimized")
                 continue
@@ -330,10 +394,11 @@ class HandlerOptimizer:
         buffer.name = reference
         return buffer
 
-    def optimize(self, crac_object: BytesIO, loadflow_parameters):
+    def optimize(self, crac_object: BytesIO, loadflow_parameters, overrides: dict | None = None):
         """Run RAO with each profile in order and return the first successful attempt.
 
         If all profiles fail, the last attempt is returned so its failure status still reaches Elastic.
+        The overrides (manual validation) are applied on top of every profile.
         """
         optimizer, profile = None, None
         for profile in RAO_PROFILES:
@@ -341,6 +406,8 @@ class HandlerOptimizer:
             settings.profile = profile
             settings.set(OBJECTIVE_OVERRIDES[conf.rao_objective])
             settings.set(profile["overrides"])
+            if overrides:
+                settings.set(overrides)
             logger.info(f"Running optimization with RAO profile: {profile['name']}, "
                         f"objective function: {settings.get('objective-function.type')}")
 
@@ -482,7 +549,7 @@ class HandlerOptimizer:
             hashing=True,
         )
 
-    def run_stages(self, task: dict, loadflow_parameters) -> list[dict]:
+    def run_stages(self, task: dict, loadflow_parameters, overrides: dict | None = None) -> list[dict]:
         """Run the optimization stages of the task in order (rao.stages) until one leaves no overload.
 
         Returns the stages with results: stage number and name, CRAC, optimizer, RAO settings and results.
@@ -494,7 +561,8 @@ class HandlerOptimizer:
             logger.info(f"Optimization stage {number}/{len(stages)}: {stage['name']}")
             crac_object = self._download(task['crac_bucket'], stage['crac_reference'])
             optimizer, profile, settings = self.optimize(crac_object=crac_object,
-                                                         loadflow_parameters=loadflow_parameters)
+                                                         loadflow_parameters=loadflow_parameters,
+                                                         overrides=overrides)
             if optimizer.results is None:
                 logger.error(f"Optimizer has no results for stage: {stage['name']}")
                 continue
@@ -581,7 +649,13 @@ class HandlerOptimizer:
             settings_keyword=task['loadflow_settings'],
         )
 
-        runs = self.run_stages(task=task, loadflow_parameters=lf_settings_manager.build_pypowsybl_parameters())
+        # Manual validation: the search tree can combine all selected remedial actions
+        overrides = manual_validation_overrides(headers)
+        if overrides:
+            logger.info(f"Manual remedial action validation, RAO parameter overrides: {overrides}")
+
+        runs = self.run_stages(task=task, loadflow_parameters=lf_settings_manager.build_pypowsybl_parameters(),
+                               overrides=overrides)
         if not runs:
             logger.error(f"Optimizer has no results for contingency: {contingency_id}")
             return message, properties

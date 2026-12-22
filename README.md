@@ -32,7 +32,7 @@ flowchart TD
     style ELK fill:#FFFFFF
     style Operator color:#000000
     style BMS fill:#FFFFFF
-
+```
 
 # Remedial action costs
 
@@ -137,3 +137,43 @@ Settings (`rao/settings.py`, see `config/.example.env`):
 - `RAO_OBJECTIVE`: `MIN_COST` or `MAX_MIN_MARGIN`.
 
 Tests: `uv run pytest tests/test_crac_costs.py tests/test_substation_security.py`.
+
+# Manual remedial action validation (Jenkins)
+
+Checks whether one proposed curative remedial action, or a few, fix the violation of one contingency of a past CSA
+run. The Jenkins job runs `scripts/manual_rao.py`: it downloads the archived SAR of the run and re-publishes it
+unchanged to `rao.violations`, with the headers `manual-contingency-id`, `manual-ra-ids` and
+`trigger=manual-validation`. RAO prepares the network as usual and runs a restricted optimization of that contingency:
+the topology stage only, with only the selected network actions (TopologyAction, ShuntCompensatorModification), as
+curative actions whatever their kind or `normalAvailable`. The search tree can combine all of them and none is skipped
+for being far from the most limiting element. RAO is not forced to apply them: when it applies none, they do not help.
+Under the MIN_COST objective their cost (`CRAC_COSTS_PATH`) counts too. SAR generation (`rao/sar.py`) leaves these
+runs out.
+
+Jenkins parameters (freestyle job): `SAR_REFERENCE` (archived SAR as exported by CSA, `CSA/{ID|1D}/yyyymmdd/SAR_...xml`,
+read from bucket `opde-confidential-analyses`, `SAR_BUCKET` in the script), `CONTENT_REFERENCE` (CGM), `SCENARIO_TIME`
+(ISO, UTC), `TIME_HORIZON` (choice `ID`, `1D`), `RUN_ID`, `CONTINGENCY_ID`
+(contingency mRID), `RA_MRIDS` (comma separated GridStateAlterationRemedialAction mRIDs) and optional
+`LOADFLOW_SETTINGS`. Credentials as environment variables from the Jenkins credentials store: `MINIO_SERVER`,
+`MINIO_USERNAME`, `MINIO_PASSWORD`, `RMQ_SERVER`, `RMQ_PORT`, `RMQ_VHOST`, `RMQ_USERNAME`, `RMQ_PASSWORD`.
+The user (`username` header) is `--username`, else `BUILD_USER_ID` or `BUILD_USER` (build user vars plugin), else the
+system user.
+
+Shell step, versions as in `uv.lock`:
+
+```sh
+python3 -m venv .venv-manual-rao
+. .venv-manual-rao/bin/activate
+pip install -q pika==1.3.2 minio==7.2.16 loguru==0.7.3 pydantic-settings==2.16.1 lxml==6.0.0 requests==2.32.3 aniso8601==10.0.1
+python scripts/manual_rao.py --sar-reference "$SAR_REFERENCE" --content-reference "$CONTENT_REFERENCE" \
+  --scenario-time "$SCENARIO_TIME" --time-horizon "$TIME_HORIZON" --run-id "$RUN_ID" \
+  --contingency-id "$CONTINGENCY_ID" --ra-mrids "$RA_MRIDS" --loadflow-settings "$LOADFLOW_SETTINGS"
+```
+
+The script prints the message id and the Kibana filters: `rmq.message-id : "<id>"` in `rao-results*` (every manual
+run: `rmq.trigger : "manual-validation"`), `message-id : "<id>"` in `rao-logs*`. A selected action that RAO applied
+shows as `networkActionId` on the curative CNECs, `stage.solved` tells whether an overload is left. These failures
+leave no results, only an error in `rao-logs`:
+- the contingency has no violation that RAO optimizes (`isViolation`, `VIOLATION_THRESHOLD_PERCENT`, current only),
+- an mRID is not in the CRAC: unknown or not in the remedial action lists of the scenario time, costly or unsupported
+  alteration type, equipment not in the network model, or all its actions dropped. Nothing is optimized then.

@@ -32,7 +32,8 @@ class CracBuilder:
     EXCLUDED_MODEL_AUTHORS = ()
 
     def __init__(self, data: pd.DataFrame, network: pd.DataFrame | None, workaround: CracWorkaroundContext | None = None,
-                 costs: CostConfig | None = None, iidm_network=None, weak_substation_min_kv: float | None = None):
+                 costs: CostConfig | None = None, iidm_network=None, weak_substation_min_kv: float | None = None,
+                 remedial_action_ids: set[str] | None = None):
         logger.info(f"CRAC builder initialized")
         self.data = data
         self.network = network
@@ -40,6 +41,9 @@ class CracBuilder:
         self._crac = None
         self.workaround = workaround or CracWorkaroundContext()
         self.costs = costs
+        # Manual validation (scripts/manual_rao.py): only these GridStateAlterationRemedialAction mRIDs, as curative
+        # actions whatever their kind or normalAvailable. None builds all remedial actions of the lists
+        self.remedial_action_ids = remedial_action_ids
         # pypowsybl network the RAO runs on: countertrade keys follow its target_p, boundary lines and weakly
         # connected substations (costs), open bay switches and the equipment status are read from it
         self.iidm_network = iidm_network
@@ -1066,11 +1070,20 @@ class CracBuilder:
         grid_state_alteration = self.data.key_tableview("GridStateAlteration.GridStateAlterationRemedialAction",
                                                         string_to_number=False)
         remedial_actions = self.data.type_tableview("GridStateAlterationRemedialAction", string_to_number=False)
-        # Exclude remedial actions which normalAvailable = false
+        manual = self.remedial_action_ids is not None
+        if manual:
+            remedial_actions = remedial_actions[remedial_actions["IdentifiedObject.mRID"].isin(self.remedial_action_ids)]
+            logger.info(f"Manual validation: {len(remedial_actions)} of {len(self.remedial_action_ids)} selected "
+                        f"remedial actions found in the remedial action lists")
+        # Exclude remedial actions which normalAvailable = false, the selected ones of a manual validation are kept
         not_available = remedial_actions["RemedialAction.normalAvailable"].astype(str).str.lower() == "false"
         for name in remedial_actions.loc[not_available, "IdentifiedObject.name"]:
-            logger.warning(f"Remedial action excluded due to 'normalAvailable' is false: {name}")
-        remedial_actions = remedial_actions[~not_available]
+            if manual:
+                logger.info(f"Remedial action 'normalAvailable' false ignored for manual validation: {name}")
+            else:
+                logger.warning(f"Remedial action excluded due to 'normalAvailable' is false: {name}")
+        if not manual:
+            remedial_actions = remedial_actions[~not_available]
         remedial_actions = remedial_actions.merge(grid_state_alteration,
                                                   left_on="IdentifiedObject.mRID",
                                                   right_on="GridStateAlteration.GridStateAlterationRemedialAction",
@@ -1143,7 +1156,8 @@ class CracBuilder:
                 onInstantUsageRules=[
                     {
                         # "usageMethod": "available", # Not supported in CRAC version 2.11
-                        "instant": data["RemedialAction.kind"].iloc[0].split(".")[-1]
+                        # Manual validation checks curative remedial actions only
+                        "instant": "curative" if manual else data["RemedialAction.kind"].iloc[0].split(".")[-1]
                     }
                 ],
                 terminalsConnectionActions=[i for i in actions if isinstance(i, models.TerminalsAction)],
