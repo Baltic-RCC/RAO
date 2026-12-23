@@ -1,51 +1,95 @@
-"""Manual validation of curative remedial actions (Baltic-RCC/RAO#52): re-publishes the archived SAR of a CSA run
-unchanged to the RAO input queue, with headers that make RAO optimize only the selected remedial actions, as curative
-actions on one contingency, in the topology stage. RAO keeps its violation filter, the contingency must have a
-violation in the SAR. Fire-and-forget: results go to rao-results and logs to rao-logs as usual, tagged
-trigger=manual-validation, find them with the printed message id.
+"""Manual validation of curative remedial actions (Baltic-RCC/RAO#52): runs the RAO virtual operator here for one
+contingency of a past CSA run, with only the selected remedial actions, as curative actions in the topology stage, and
+publishes its optimization task to the RAO optimizer workers. RAO keeps its violation filter, the contingency must have
+a violation in the SAR. Results go to rao-results as usual, tagged trigger=manual-validation, find them with the
+printed message id.
 
-Credentials come from the environment, names as in config/.example.env: MINIO_SERVER, MINIO_USERNAME, MINIO_PASSWORD,
-RMQ_SERVER, RMQ_PORT, RMQ_VHOST, RMQ_USERNAME, RMQ_PASSWORD.
+Runs in the RAO image, with the RAO settings (config/.example.env): MinIO, RabbitMQ and Elastic.
 
     python scripts/manual_rao.py --sar-reference CSA/ID/20261130/SAR_20261130_ID_09_<uuid>.xml
         --content-reference <CGM reference> --scenario-time 2026-11-30T22:30:00Z --time-horizon ID --run-id 09
         --contingency-id <contingency mRID> --ra-mrids <RA mRID>,<RA mRID>
-
-Needs only pika, minio, loguru, pydantic-settings, lxml, requests and aniso8601: pandas, pypowsybl and the RAO
-handlers are never imported.
 """
 import argparse
+import functools
+import json
 import os
 import sys
-import types
 import uuid
 from datetime import datetime, timedelta
 from pathlib import Path
+import pika
+from lxml import etree
+from loguru import logger
+from config.settings import RmqSettings
+from rao.crac.builder import CracBuilder
+from rao.crac.costs import OPPOSITE_DIRECTION_SUFFIX
+from rao.handlers import HandlerVirtualOperator, RAO_PARAMETERS_HEADER, conf
+from rao.sar import MANUAL_VALIDATION_TRIGGER
 
-REPO_ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(REPO_ROOT))
-
-# Importing the config package sets up the RAO logging (config/__init__.py), which needs pypowsybl and elasticsearch.
-# Only its settings module is used here, the package is registered without running its __init__
-if "config" not in sys.modules:
-    config_package = types.ModuleType("config")
-    config_package.__path__ = [str(REPO_ROOT / "config")]
-    sys.modules["config"] = config_package
-
-import pika  # noqa: E402
-from loguru import logger  # noqa: E402
-from config.settings import RmqSettings  # noqa: E402
-from rao.settings import OperatorConsumerSettings, RaoHandlerSettings  # noqa: E402
-
-DEFAULT_QUEUE = OperatorConsumerSettings.model_fields["rmq_queue_in"].default
-LOADFLOW_SETTINGS_HEADER = RaoHandlerSettings.model_fields["loadflow_settings_header"].default
-# Results of this trigger are left out of the SAR generated from RAO results (rao.sar.MANUAL_VALIDATION_TRIGGER)
-TRIGGER = "manual-validation"
-SOURCE_MODULE = "rao-manual-validation"
 # Bucket of the SAR profiles archived by CSA, the SAR reference is the object name in it as exported by CSA
 SAR_BUCKET = "opde-confidential-analyses"
+SOURCE_MODULE = "rao-manual-validation"
+TOPOLOGY_SEARCH_TREE = "extensions.open-rao-search-tree-parameters.topological-actions-optimization"
+RDF_RESOURCE = "{http://www.w3.org/1999/02/22-rdf-syntax-ns#}resource"
 # User running the script, when no --username is given
 USERNAME_VARIABLES = ("USERNAME", "USER")
+
+
+class MissingRemedialActions(Exception):
+    """Selected remedial actions without a network action in the CRAC."""
+
+
+class SelectedActionsCracBuilder(CracBuilder):
+    """CRAC of the topology stage with only the selected remedial actions, as curative actions whatever their kind or
+    normalAvailable. A selected remedial action without a network action in the CRAC fails the validation."""
+
+    def __init__(self, data, remedial_action_ids: list[str], **kwargs):
+        self.remedial_action_ids = remedial_action_ids
+        # Selected remedial actions curative and available, in the remedial action lists data
+        selected = data.ID.isin(data.loc[(data.KEY == "IdentifiedObject.mRID") & data.VALUE.isin(remedial_action_ids),
+                                         "ID"])
+        data = data.copy()
+        kind = selected & (data.KEY == "RemedialAction.kind")
+        data.loc[kind, "VALUE"] = data.loc[kind, "VALUE"].str.rsplit(".", n=1).str[0] + ".curative"
+        data.loc[selected & (data.KEY == "RemedialAction.normalAvailable"), "VALUE"] = "true"
+        super().__init__(data=data, **kwargs)
+
+    def build_stage_cracs(self, stages: list[str], **kwargs) -> dict[str, dict]:
+        crac = super().build_stage_cracs(stages=["topology"], **kwargs)["topology"]
+        # The opposite direction action of an 'upAndDown' pair can be the only one kept of it
+        crac["networkActions"] = [action for action in crac.get("networkActions", [])
+                                  if action["id"].removesuffix(OPPOSITE_DIRECTION_SUFFIX) in self.remedial_action_ids]
+        found = {action["id"].removesuffix(OPPOSITE_DIRECTION_SUFFIX) for action in crac["networkActions"]}
+        if missing := [i for i in self.remedial_action_ids if i not in found]:
+            raise MissingRemedialActions(f"Remedial actions not in the CRAC: {', '.join(missing)}. Possible reasons: not in the remedial action lists of the scenario time, costly or unsupported alteration type, equipment not in the network model")
+        return {"topology": crac}
+
+class PublishCounter:
+    """RabbitMQ channel publishing persistent and confirmed by the broker (fails if not routed), counts the messages."""
+
+    def __init__(self, channel):
+        self.channel = channel
+        self.published = 0
+
+    def basic_publish(self, **kwargs):
+        self.channel.basic_publish(**kwargs, mandatory=True)
+        self.published += 1
+
+
+def contingency_results_only(sar: bytes, contingency_id: str) -> tuple[bytes, int]:
+    """SAR without the power flow results of other contingencies, so the operator optimizes only this one.
+    Returns the SAR and the number of results of the contingency."""
+    root = etree.fromstring(sar)
+    kept = 0
+    for reference in list(root.iter("{*}ContingencyPowerFlowResult.Contingency")):
+        value = (reference.get(RDF_RESOURCE) or reference.text or "").strip()
+        if value.removeprefix("urn:uuid:").removeprefix("#").removeprefix("_") == contingency_id:
+            kept += 1
+        else:
+            result = reference.getparent()
+            result.getparent().remove(result)
+    return etree.tostring(root, xml_declaration=True, encoding="utf-8"), kept
 
 
 def parse_scenario_time(value: str) -> str:
@@ -78,7 +122,8 @@ def default_username() -> str:
 
 
 def build_headers(args: argparse.Namespace, message_id: str) -> dict:
-    """RMQ headers of the re-published SAR, the manual ones are read by rao.handlers (MANUAL_*_HEADER)."""
+    """Headers of the operator message, copied to the optimization task and its results (rmq.*). The results carry the
+    run id of the CSA run, SAR generation (rao.sar) leaves them out by their trigger."""
     headers = {
         "content-reference": args.content_reference,
         "scenario-time": args.scenario_time,
@@ -86,48 +131,17 @@ def build_headers(args: argparse.Namespace, message_id: str) -> dict:
         "run-id": args.run_id,
         "manual-contingency-id": args.contingency_id,
         "manual-ra-ids": ",".join(args.ra_mrids),
-        "trigger": TRIGGER,
+        "trigger": MANUAL_VALIDATION_TRIGGER,
         "username": (args.username or "").strip() or default_username(),
         "message-id": message_id,
         "source-module": SOURCE_MODULE,
+        # The curative search tree can combine all selected remedial actions, none skipped for its distance
+        RAO_PARAMETERS_HEADER: json.dumps({f"{TOPOLOGY_SEARCH_TREE}.max-curative-search-tree-depth": len(args.ra_mrids),
+                                           f"{TOPOLOGY_SEARCH_TREE}.skip-actions-far-from-most-limiting-element": False}),
     }
     if loadflow_settings := (args.loadflow_settings or "").strip():
-        headers[LOADFLOW_SETTINGS_HEADER] = loadflow_settings
+        headers[conf.loadflow_settings_header] = loadflow_settings
     return headers
-
-
-def download_sar(reference: str) -> bytes:
-    # Imported here, the MinIO settings need the credentials on import (--help works without them)
-    from integrations.s3_storage import S3Minio
-
-    logger.info(f"Downloading SAR from bucket {SAR_BUCKET}: {reference}")
-    content = S3Minio().download_object(bucket_name=SAR_BUCKET, object_name=reference)
-    if content is None:
-        raise SystemExit(f"SAR not found in bucket {SAR_BUCKET}: {reference}")
-    return content
-
-
-def publish(body: bytes, headers: dict, queue: str):
-    """Publish persistent to the queue through the default exchange, confirmed by the broker (fails if not routed)."""
-    settings = RmqSettings()
-    credentials = pika.PlainCredentials(settings.rmq_username, settings.rmq_password.get_secret_value())
-    connection = pika.BlockingConnection(pika.ConnectionParameters(host=settings.rmq_server,
-                                                                   port=settings.rmq_port,
-                                                                   virtual_host=settings.rmq_vhost,
-                                                                   credentials=credentials))
-    try:
-        channel = connection.channel()
-        channel.confirm_delivery()
-        channel.basic_publish(exchange="",
-                              routing_key=queue,
-                              body=body,
-                              properties=pika.BasicProperties(headers=headers,
-                                                              delivery_mode=2,
-                                                              content_type="application/octet-stream"),
-                              mandatory=True)
-    finally:
-        connection.close()
-    logger.info(f"SAR ({len(body)} bytes) published to queue {queue}")
 
 
 def main():
@@ -144,25 +158,48 @@ def main():
                         help="comma separated GridStateAlterationRemedialAction mRIDs of the remedial action lists")
     parser.add_argument("--loadflow-settings", help="loadflow settings key, the RAO default when not given")
     parser.add_argument("--username", help=f"who validates, default from {', '.join(USERNAME_VARIABLES)}")
-    parser.add_argument("--queue", default=DEFAULT_QUEUE, help=f"RAO input queue, default {DEFAULT_QUEUE}")
     args = parser.parse_args()
 
     message_id = str(uuid.uuid4())
     headers = build_headers(args, message_id)
     logger.info(f"Manual validation headers: {headers}")
 
-    publish(body=download_sar(args.sar_reference), headers=headers, queue=args.queue)
+    operator = HandlerVirtualOperator()
+    operator.crac_builder = functools.partial(SelectedActionsCracBuilder, remedial_action_ids=args.ra_mrids)
+    sar = operator.object_storage.s3_service.download_object(bucket_name=SAR_BUCKET, object_name=args.sar_reference)
+    if sar is None:
+        raise SystemExit(f"SAR not found in bucket {SAR_BUCKET}: {args.sar_reference}")
+    sar, results = contingency_results_only(sar, args.contingency_id)
+    if not results:
+        raise SystemExit(f"SAR has no results of contingency {args.contingency_id}")
 
-    print(f"--- Published manual validation, message-id: {message_id}")
-    print(f"--- Kibana filters, results in rao-results*: rmq.message-id : \"{message_id}\"")
-    print(f"---                logs in rao-logs*:       message-id : \"{message_id}\"")
+    settings = RmqSettings()
+    credentials = pika.PlainCredentials(settings.rmq_username, settings.rmq_password.get_secret_value())
+    connection = pika.BlockingConnection(pika.ConnectionParameters(host=settings.rmq_server, port=settings.rmq_port,
+                                                                   virtual_host=settings.rmq_vhost,
+                                                                   credentials=credentials))
+    try:
+        channel = connection.channel()
+        channel.confirm_delivery()
+        tasks = PublishCounter(channel)
+        operator.handle(message=sar, properties=pika.BasicProperties(headers=headers), channel=tasks)
+    except MissingRemedialActions as error:
+        raise SystemExit(f"No optimization task published. {error}")
+    finally:
+        connection.close()
+    if not tasks.published:
+        raise SystemExit(f"No optimization task published, contingency {args.contingency_id} has no violation that "
+                         f"RAO optimizes (see the log above)")
+
+    print(f"--- Optimization task published to {conf.rmq_queue_out}, message-id: {message_id}")
+    print(f"--- Kibana filter, results in rao-results*: rmq.message-id : \"{message_id}\"")
 
 
 if __name__ == "__main__":
     if len(sys.argv) == 1:
         # Local run emulating the parametrized job: fill in the job parameters, each is passed as the argument of the
-        # same name (SAR_REFERENCE -> --sar-reference), empty ones are left out. Credentials (MINIO_*, RMQ_*) come
-        # from the environment or config/.env. Publishes for real, RAO optimizes the message
+        # same name (SAR_REFERENCE -> --sar-reference), empty ones are left out. Settings (MinIO, RabbitMQ, Elastic)
+        # come from the environment or config/.env. Publishes for real, RAO optimizes the task
         job_parameters = {
             "SAR_REFERENCE": "CSA/ID/20261130/SAR_20261130_ID_09_<uuid>.xml",  # as exported by CSA, bucket SAR_BUCKET
             "CONTENT_REFERENCE": "<CGM content reference>",
@@ -173,7 +210,6 @@ if __name__ == "__main__":
             "RA_MRIDS": "<RA mRID 1>,<RA mRID 2>",
             "LOADFLOW_SETTINGS": "",  # optional, the RAO default when empty
             "USERNAME": "",  # optional, default the system user (USERNAME, USER)
-            "QUEUE": "",  # optional, default rao.violations
         }
         for name, value in job_parameters.items():
             if value:
