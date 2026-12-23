@@ -25,6 +25,7 @@ SAR_ENDPOINT = "/api/v1/security-analysis-result/generate"
 SCENARIO_TIME_FIELD = "@scenario_timestamp"
 TIME_HORIZON_FIELD = "@time_horizon.keyword"
 RUN_ID_FIELD = "@run_id.keyword"
+SOURCE_MODULE_FIELD = "rmq.source-module.keyword"
 
 
 class SarRequest(BaseModel):
@@ -55,7 +56,7 @@ def fetch_results(elastic: Elastic, request: SarRequest) -> pd.DataFrame:
         {"term": {TIME_HORIZON_FIELD: request.time_horizon}},
         {"term": {RUN_ID_FIELD: request.run_id}},
         {"exists": {"field": "rmq.batch-id"}},
-    ]}}
+    ], "must_not": [{"terms": {SOURCE_MODULE_FIELD: conf.sar_excluded_source_modules}}]}}
     index = f"{conf.elastic_results_index}*"  # monthly rollover indices
     logger.info(f"Querying {index} for scenario {scenario_time} [{request.time_horizon}]")
     hits = scan(elastic.client, index=index, query={"query": query})

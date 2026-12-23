@@ -27,8 +27,14 @@ from loguru import logger
 
 conf = RaoHandlerSettings()
 
+# Optional message header: RAO parameter overrides (JSON object, dotted paths as in rao.parameters.profiles), applied
+# on top of every RAO profile
+RAO_PARAMETERS_HEADER = "rao-parameters"
+
 
 class HandlerVirtualOperator:
+    # Builds the CRACs of the optimization tasks, can be replaced by a CracBuilder subclass
+    crac_builder = CracBuilder
 
     def __init__(self, current_violations_only: bool = conf.optimize_only_current_violations, debug: bool = conf.debug):
 
@@ -248,9 +254,9 @@ class HandlerVirtualOperator:
         network_triplets = pd.read_RDF(network_object)
         crac_costs = CostConfig.from_file(conf.crac_costs_path) if conf.crac_costs_path else None
         weak_substation_min_kv = conf.crac_weak_substation_min_kv if conf.crac_weak_substation_check else None
-        crac_service = CracBuilder(data=input_files_data, network=network_triplets, workaround=workaround_ctx,
-                                   costs=crac_costs, iidm_network=self.network,
-                                   weak_substation_min_kv=weak_substation_min_kv)
+        crac_service = self.crac_builder(data=input_files_data, network=network_triplets, workaround=workaround_ctx,
+                                         costs=crac_costs, iidm_network=self.network,
+                                         weak_substation_min_kv=weak_substation_min_kv)
         crac_service.get_limits()  # get limits from model and store in CRAC service object
 
         # Store prepared network (with workarounds applied) so optimizer workers do not repeat them
@@ -330,10 +336,11 @@ class HandlerOptimizer:
         buffer.name = reference
         return buffer
 
-    def optimize(self, crac_object: BytesIO, loadflow_parameters):
+    def optimize(self, crac_object: BytesIO, loadflow_parameters, overrides: dict | None = None):
         """Run RAO with each profile in order and return the first successful attempt.
 
         If all profiles fail, the last attempt is returned so its failure status still reaches Elastic.
+        The overrides (RAO_PARAMETERS_HEADER) are applied on top of every profile.
         """
         optimizer, profile = None, None
         for profile in RAO_PROFILES:
@@ -341,6 +348,7 @@ class HandlerOptimizer:
             settings.profile = profile
             settings.set(OBJECTIVE_OVERRIDES[conf.rao_objective])
             settings.set(profile["overrides"])
+            settings.set(overrides or {})
             logger.info(f"Running optimization with RAO profile: {profile['name']}, "
                         f"objective function: {settings.get('objective-function.type')}")
 
@@ -482,7 +490,7 @@ class HandlerOptimizer:
             hashing=True,
         )
 
-    def run_stages(self, task: dict, loadflow_parameters) -> list[dict]:
+    def run_stages(self, task: dict, loadflow_parameters, overrides: dict | None = None) -> list[dict]:
         """Run the optimization stages of the task in order (rao.stages) until one leaves no overload.
 
         Returns the stages with results: stage number and name, CRAC, optimizer, RAO settings and results.
@@ -494,7 +502,8 @@ class HandlerOptimizer:
             logger.info(f"Optimization stage {number}/{len(stages)}: {stage['name']}")
             crac_object = self._download(task['crac_bucket'], stage['crac_reference'])
             optimizer, profile, settings = self.optimize(crac_object=crac_object,
-                                                         loadflow_parameters=loadflow_parameters)
+                                                         loadflow_parameters=loadflow_parameters,
+                                                         overrides=overrides)
             if optimizer.results is None:
                 logger.error(f"Optimizer has no results for stage: {stage['name']}")
                 continue
@@ -581,7 +590,11 @@ class HandlerOptimizer:
             settings_keyword=task['loadflow_settings'],
         )
 
-        runs = self.run_stages(task=task, loadflow_parameters=lf_settings_manager.build_pypowsybl_parameters())
+        overrides = json.loads(headers.get(RAO_PARAMETERS_HEADER) or "{}")
+        if overrides:
+            logger.info(f"RAO parameter overrides from message header '{RAO_PARAMETERS_HEADER}': {overrides}")
+        runs = self.run_stages(task=task, loadflow_parameters=lf_settings_manager.build_pypowsybl_parameters(),
+                               overrides=overrides)
         if not runs:
             logger.error(f"Optimizer has no results for contingency: {contingency_id}")
             return message, properties

@@ -32,7 +32,7 @@ flowchart TD
     style ELK fill:#FFFFFF
     style Operator color:#000000
     style BMS fill:#FFFFFF
-
+```
 
 # Remedial action costs
 
@@ -137,3 +137,44 @@ Settings (`rao/settings.py`, see `config/.example.env`):
 - `RAO_OBJECTIVE`: `MIN_COST` or `MAX_MIN_MARGIN`.
 
 Tests: `uv run pytest tests/test_crac_costs.py tests/test_substation_security.py`.
+
+# Manual remedial action validation
+
+Checks whether one proposed curative remedial action, or a few, fix the violation of one contingency of a past CSA
+run. A parametrized job runs `scripts/manual_rao.py`, which runs the virtual operator (`HandlerVirtualOperator`) itself:
+it downloads the archived SAR of the run, keeps the results of the contingency, prepares the network as usual and
+publishes one optimization task to the optimizer workers (`rao.violations-optimization`). The task has the topology
+stage only, with only the selected network actions (TopologyAction, ShuntCompensatorModification), as curative actions
+whatever their kind or `normalAvailable` (`SelectedActionsCracBuilder` in the script, set as the operator's
+`crac_builder`). Its `rao-parameters` header lets the search tree combine all of them and skip none for being far from
+the most limiting element. RAO is not forced to apply them: when it applies none, they do not help. Under the MIN_COST
+objective their cost (`CRAC_COSTS_PATH`) counts too. The results carry the `run-id` of the CSA run, `trigger=MANUAL`
+and `source-module=rao-manual-validation`. SAR generation (`rao/sar.py`) leaves out the results of the source modules in
+`SAR_EXCLUDED_SOURCE_MODULES` (default `["rao-manual-validation"]`).
+
+Job parameters: `SAR_REFERENCE` (archived SAR as exported by CSA, `CSA/{ID|1D}/yyyymmdd/SAR_...xml`,
+read from bucket `opde-confidential-analyses`, `SAR_BUCKET` in the script), `CONTENT_REFERENCE` (CGM), `SCENARIO_TIME`
+(ISO, UTC), `TIME_HORIZON` (choice `ID`, `1D`), `RUN_ID`, `CONTINGENCY_ID`
+(contingency mRID), `RA_MRIDS` (comma separated GridStateAlterationRemedialAction mRIDs) and optional
+`LOADFLOW_SETTINGS`. The user (`username` header) is `--username`, e.g. the user who started the job, else the system
+user running the script.
+
+The script needs the RAO dependencies and settings (`config/.example.env`): MinIO, RabbitMQ and Elastic (network model,
+input data and loadflow settings), and the memory of an operator to load the network model. Run it in the RAO image,
+with the `scripts` folder of the repository mounted:
+
+```sh
+docker run --rm --env-file rao.env -v "$PWD/scripts:/app/scripts:ro" balticrcc/rao:<tag> scripts/manual_rao.py \
+  --sar-reference "$SAR_REFERENCE" --content-reference "$CONTENT_REFERENCE" --scenario-time "$SCENARIO_TIME" \
+  --time-horizon "$TIME_HORIZON" --run-id "$RUN_ID" --contingency-id "$CONTINGENCY_ID" --ra-mrids "$RA_MRIDS" \
+  --loadflow-settings "$LOADFLOW_SETTINGS"
+```
+
+The job log shows the operator log. The script prints the message id and the Kibana filter of the results,
+`rmq.message-id : "<id>"` in `rao-results*` (every manual run: `rmq.source-module : "rao-manual-validation"`). A
+selected action that RAO applied shows as `networkActionId` on the curative CNECs, `stage.solved` tells whether an
+overload is left.
+The script fails, nothing optimized, when the SAR is not found, has no results of the contingency, the contingency has
+no violation that RAO optimizes (`isViolation`, `VIOLATION_THRESHOLD_PERCENT`, current only) or an mRID is not in the
+CRAC: unknown or not in the remedial action lists of the scenario time, costly or unsupported alteration type,
+equipment not in the network model, or all its actions dropped.
