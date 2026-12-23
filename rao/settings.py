@@ -45,3 +45,4 @@ class RaoHandlerSettings(AppSettings):
     # SAR generation
     nc_profile_service_url: str = "http://nc-profile-service:8000"
     nc_profile_service_timeout: int = 60
+    sar_excluded_source_modules: list[str] = ["rao-manual-validation"]

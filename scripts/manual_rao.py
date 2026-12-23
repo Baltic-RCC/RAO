@@ -1,8 +1,8 @@
 """Manual validation of curative remedial actions (Baltic-RCC/RAO#52): runs the RAO virtual operator here for one
 contingency of a past CSA run, with only the selected remedial actions, as curative actions in the topology stage, and
 publishes its optimization task to the RAO optimizer workers. RAO keeps its violation filter, the contingency must have
-a violation in the SAR. Results go to rao-results as usual, tagged trigger=manual-validation, find them with the
-printed message id.
+a violation in the SAR. Results go to rao-results as usual, tagged source-module=rao-manual-validation, find them with
+the printed message id.
 
 Runs in the RAO image, with the RAO settings (config/.example.env): MinIO, RabbitMQ and Elastic.
 
@@ -17,19 +17,21 @@ import os
 import sys
 import uuid
 from datetime import datetime, timedelta
-from pathlib import Path
+from types import SimpleNamespace
 import pika
 from lxml import etree
 from loguru import logger
-from config.settings import RmqSettings
+from integrations.rmq import BlockingClient
 from rao.crac.builder import CracBuilder
 from rao.crac.costs import OPPOSITE_DIRECTION_SUFFIX
 from rao.handlers import HandlerVirtualOperator, RAO_PARAMETERS_HEADER, conf
-from rao.sar import MANUAL_VALIDATION_TRIGGER
 
 # Bucket of the SAR profiles archived by CSA, the SAR reference is the object name in it as exported by CSA
 SAR_BUCKET = "opde-confidential-analyses"
+# SAR generation leaves the results of this source module out (SAR_EXCLUDED_SOURCE_MODULES)
 SOURCE_MODULE = "rao-manual-validation"
+# Trigger values are capitalized, as of the CSA runs (AUTO, MANUAL)
+TRIGGER = "MANUAL"
 TOPOLOGY_SEARCH_TREE = "extensions.open-rao-search-tree-parameters.topological-actions-optimization"
 RDF_RESOURCE = "{http://www.w3.org/1999/02/22-rdf-syntax-ns#}resource"
 # User running the script, when no --username is given
@@ -64,18 +66,6 @@ class SelectedActionsCracBuilder(CracBuilder):
         if missing := [i for i in self.remedial_action_ids if i not in found]:
             raise MissingRemedialActions(f"Remedial actions not in the CRAC: {', '.join(missing)}. Possible reasons: not in the remedial action lists of the scenario time, costly or unsupported alteration type, equipment not in the network model")
         return {"topology": crac}
-
-class PublishCounter:
-    """RabbitMQ channel publishing persistent and confirmed by the broker (fails if not routed), counts the messages."""
-
-    def __init__(self, channel):
-        self.channel = channel
-        self.published = 0
-
-    def basic_publish(self, **kwargs):
-        self.channel.basic_publish(**kwargs, mandatory=True)
-        self.published += 1
-
 
 def contingency_results_only(sar: bytes, contingency_id: str) -> tuple[bytes, int]:
     """SAR without the power flow results of other contingencies, so the operator optimizes only this one.
@@ -123,7 +113,7 @@ def default_username() -> str:
 
 def build_headers(args: argparse.Namespace, message_id: str) -> dict:
     """Headers of the operator message, copied to the optimization task and its results (rmq.*). The results carry the
-    run id of the CSA run, SAR generation (rao.sar) leaves them out by their trigger."""
+    run id of the CSA run, SAR generation (rao.sar) leaves them out by their source module."""
     headers = {
         "content-reference": args.content_reference,
         "scenario-time": args.scenario_time,
@@ -131,7 +121,7 @@ def build_headers(args: argparse.Namespace, message_id: str) -> dict:
         "run-id": args.run_id,
         "manual-contingency-id": args.contingency_id,
         "manual-ra-ids": ",".join(args.ra_mrids),
-        "trigger": MANUAL_VALIDATION_TRIGGER,
+        "trigger": TRIGGER,
         "username": (args.username or "").strip() or default_username(),
         "message-id": message_id,
         "source-module": SOURCE_MODULE,
@@ -173,23 +163,24 @@ def main():
     if not results:
         raise SystemExit(f"SAR has no results of contingency {args.contingency_id}")
 
-    settings = RmqSettings()
-    credentials = pika.PlainCredentials(settings.rmq_username, settings.rmq_password.get_secret_value())
-    connection = pika.BlockingConnection(pika.ConnectionParameters(host=settings.rmq_server, port=settings.rmq_port,
-                                                                   virtual_host=settings.rmq_vhost,
-                                                                   credentials=credentials))
+    # The operator publishes its optimization tasks to the channel given. They are kept and published when it is done:
+    # preparing the network takes minutes, a RabbitMQ connection open meanwhile would miss its heartbeats
+    tasks = []
     try:
-        channel = connection.channel()
-        channel.confirm_delivery()
-        tasks = PublishCounter(channel)
-        operator.handle(message=sar, properties=pika.BasicProperties(headers=headers), channel=tasks)
+        operator.handle(message=sar, properties=pika.BasicProperties(headers=headers),
+                        channel=SimpleNamespace(basic_publish=lambda **task: tasks.append(task)))
     except MissingRemedialActions as error:
         raise SystemExit(f"No optimization task published. {error}")
-    finally:
-        connection.close()
-    if not tasks.published:
+    if not tasks:
         raise SystemExit(f"No optimization task published, contingency {args.contingency_id} has no violation that "
                          f"RAO optimizes (see the log above)")
+
+    rmq = BlockingClient()
+    try:
+        for task in tasks:
+            rmq.publish_channel.basic_publish(**task)
+    finally:
+        rmq.close()
 
     print(f"--- Optimization task published to {conf.rmq_queue_out}, message-id: {message_id}")
     print(f"--- Kibana filter, results in rao-results*: rmq.message-id : \"{message_id}\"")

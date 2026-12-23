@@ -148,8 +148,9 @@ stage only, with only the selected network actions (TopologyAction, ShuntCompens
 whatever their kind or `normalAvailable` (`SelectedActionsCracBuilder` in the script, set as the operator's
 `crac_builder`). Its `rao-parameters` header lets the search tree combine all of them and skip none for being far from
 the most limiting element. RAO is not forced to apply them: when it applies none, they do not help. Under the MIN_COST
-objective their cost (`CRAC_COSTS_PATH`) counts too. The results carry the `run-id` of the CSA run and
-`trigger=manual-validation`, SAR generation (`rao/sar.py`) leaves them out by their trigger.
+objective their cost (`CRAC_COSTS_PATH`) counts too. The results carry the `run-id` of the CSA run, `trigger=MANUAL`
+and `source-module=rao-manual-validation`. SAR generation (`rao/sar.py`) leaves out the results of the source modules in
+`SAR_EXCLUDED_SOURCE_MODULES` (default `["rao-manual-validation"]`).
 
 Job parameters: `SAR_REFERENCE` (archived SAR as exported by CSA, `CSA/{ID|1D}/yyyymmdd/SAR_...xml`,
 read from bucket `opde-confidential-analyses`, `SAR_BUCKET` in the script), `CONTENT_REFERENCE` (CGM), `SCENARIO_TIME`
@@ -170,8 +171,9 @@ docker run --rm --env-file rao.env -v "$PWD/scripts:/app/scripts:ro" balticrcc/r
 ```
 
 The job log shows the operator log. The script prints the message id and the Kibana filter of the results,
-`rmq.message-id : "<id>"` in `rao-results*` (every manual run: `rmq.trigger : "manual-validation"`). A selected action
-that RAO applied shows as `networkActionId` on the curative CNECs, `stage.solved` tells whether an overload is left.
+`rmq.message-id : "<id>"` in `rao-results*` (every manual run: `rmq.source-module : "rao-manual-validation"`). A
+selected action that RAO applied shows as `networkActionId` on the curative CNECs, `stage.solved` tells whether an
+overload is left.
 The script fails, nothing optimized, when the SAR is not found, has no results of the contingency, the contingency has
 no violation that RAO optimizes (`isViolation`, `VIOLATION_THRESHOLD_PERCENT`, current only) or an mRID is not in the
 CRAC: unknown or not in the remedial action lists of the scenario time, costly or unsupported alteration type,
